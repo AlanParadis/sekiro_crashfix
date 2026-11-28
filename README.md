@@ -15,9 +15,7 @@ Exception code: 0xc0000005
 Fault offset: 0x0000000001aa564f
 ```
 
-The fault offset is usually `0x1aa564f`, `0x1aa566d` or `0x1aa573b`. Sometimes the faulting module is `ntdll.dll` instead (a crash inside `RtlpWaitOnCriticalSection`). Other games run fine, and verifying the game files, updating drivers, disabling overlays or removing mods doesn't help.
-
-If that matches, this DLL is for you.
+The fault offset is usually `0x1aa564f`, `0x1aa566d` or `0x1aa573b`. Sometimes the faulting module is `ntdll.dll` instead. Verifying the game files, updating drivers or removing mods doesn't help.
 
 ## Install
 
@@ -25,53 +23,60 @@ If that matches, this DLL is for you.
 2. Put it in the game folder, next to `sekiro.exe`. In Steam: right-click Sekiro → Manage → Browse local files.
 3. Launch the game from Steam as usual.
 
-A file `sekiro_crashfix.log` appears in the same folder. Its second line should say `sekiro_crashfix 1.0.0 active`.
+A file `sekiro_crashfix.log` appears in the same folder. Its first line should say `loading sekiro_crashfix 1.1.0`, and a few lines below you should see `fix applied` and `sekiro_crashfix 1.1.0 active`. If the version is different, an old copy of the DLL is still in the folder.
 
 **Uninstall:** delete `dinput8.dll`. Nothing else is modified, on disk or in your save.
 
 ## Compatibility
 
-- Sekiro **1.6.0.0, Steam**. On any other executable the DLL checks the code it is about to patch, finds it different, writes `ERROR: game code never found, fix NOT applied` to the log and does nothing else.
+- Sekiro **1.6.0.0, Steam** only. On any other version the DLL finds unexpected code, writes `ERROR: game code never found, fix NOT applied` to the log and does nothing else.
 - It can't be used together with another mod that is also a `dinput8.dll` (for example Sekiro Mod Engine), since Windows loads only one file with that name.
 - Sekiro has no online mode, so there is no ban risk.
 
-## What it does
+## What causes the crash
 
-The crash comes from a use-after-free in the game: some code still decrements the last field of a 0x258-byte object up to about half a second after that object has been destroyed. In the game's memory allocator, that field becomes part of the allocator's own bookkeeping as soon as the object is freed. The decrement corrupts it, and the game crashes a bit later, somewhere unrelated. When the memory has already been reused by another object, that object gets damaged instead, which crashes too.
+The game saves on a background thread, often several times a minute. Sometimes a save **fails to be written**, because another program has the save file open at that moment. When that happens, the game handles the error in the wrong order: it throws away the data of the failed save while the save task is still finishing. A few milliseconds later the task touches that data one last time. By then the memory belongs to the game's memory manager, which gets damaged, and the game crashes a little later, somewhere unrelated.
 
-The DLL:
+### Why only some PCs?
 
-1. **Delays the release of objects of that size by 10 seconds** (quarantine). The late decrement lands in dead memory that still belongs to the dead object and does no harm. This addresses the root cause.
-2. **Checks every free before the game performs it**, as a safety net. A corrupted neighbour pointer is repaired when the correct value can be proven, and a free that would corrupt the heap is skipped (a few hundred bytes are leaked instead).
-3. Turns the game's own "block already freed" checks, which do nothing in the retail build, into a clean exit.
+The bug only happens when a save fails, and on the PC where it was investigated, saves failed because **Synology Drive Client** was syncing the save folder. Right after each save it opened the file to upload it; when the game saved again a moment later, Windows refused it access ("file in use by another process"):
 
-The game logic isn't changed and no file on disk is modified. The full analysis is in [docs/TECHNICAL.md](docs/TECHNICAL.md).
+- with the sync client running: 3 of 8 saves failed in 2 minutes;
+- with the sync client stopped: 0 of 23 saves failed.
 
-### Why only some players?
+Any program that opens files in `%AppData%\Sekiro` right after they change can cause it: cloud sync and backup tools (Synology Drive, OneDrive, Dropbox, Google Drive…), and possibly antivirus scanners.
 
-The bug is a timing issue between the game's threads. On the PC where it was investigated (16 logical CPUs), the game crashed after about 5 minutes with all cores and after about 11 minutes when limited to 8. CPUs with many cores make the bad timing more likely. That is a plausible explanation, not a proven one.
+**Workaround without the DLL:** exclude `%AppData%\Sekiro` from your sync or backup program, or pause it while playing.
+
+## What the DLL does
+
+1. **Fixes the order.** When a save fails, the game now waits until the save task has finished before throwing its data away, which is what it already does for saves that succeed. The failed save is otherwise handled exactly as before; the next save, a few seconds later, writes everything again.
+2. **Safety net.** Save data the game throws away is kept in memory until nothing uses it any more, and every memory release is checked before the game performs it. Even if the fix above could not apply, the crash can't happen.
+
+No file on disk is modified. The full analysis is in [docs/TECHNICAL.md](docs/TECHNICAL.md).
 
 ## The log file
 
-`sekiro_crashfix.log` is written next to `sekiro.exe`, and you can delete it at any time. Every 10 minutes it prints a status line:
+`sekiro_crashfix.log` is written next to `sekiro.exe`; you can delete it at any time. Each failed save adds a `SAVE FAILED` line, followed by `save job ended, cleaning up now (fixed order)`. Every 10 minutes a status line is written. The useful values are at the end:
 
 ```
-alive: frees=4791184 quarantined=42 q_total=1327 q_released=1285 repaired=0 skipped=0 game_checks=0
+... repaired=0 skipped=0 game_checks=0 | ... in_use_at_free=0 ... | failed_saves=3 fixed=3 gave_up=0
 ```
 
-- `quarantined`, `q_total`, `q_released`: objects currently held, held in total, and released.
-- `repaired`: corruptions repaired by the safety net. Each one is a crash that would have happened.
-- `skipped`: frees refused because they would have corrupted the heap.
-- `game_checks`: invalid frees detected by the game's own checks.
+- `failed_saves`, `fixed`: saves that failed, and how many were handled in the right order. They should be equal.
+- `in_use_at_free`: save data thrown away while still in use, which is the bug. It should stay at 0.
+- `repaired`, `skipped`: memory damage caught by the safety net. They should stay at 0.
 
-If the game ever crashes with the DLL installed, the log ends with an `=== EXCEPTION` report (registers, call stack, last frees). Please attach it to an issue.
+If the game ever crashes with the DLL installed, the log ends with an `=== EXCEPTION` report. Please attach the log to an issue.
+
+**Verbose mode**, for bug reports: create an empty file named `sekiro_crashfix_verbose.txt` next to `sekiro.exe`. The log then also records every operation on the save files, with the Windows error code of each failure, and much more detail. Delete the file to go back to normal.
 
 ## Results
 
-Tested on one PC (16 logical CPUs, Windows 11, NVIDIA GPU) that crashed every 5 to 19 minutes:
+Tested on one PC (16 logical CPUs, Windows 11) that crashed every 5 to 19 minutes:
 
-- with only the safety net: 2 hours of play, 22 corruptions repaired, no crash;
-- with the quarantine: no corruption left to repair, and no crash.
+- version 1.0 (safety net only): several sessions of more than 2 hours, no crash;
+- version 1.1 (short test sessions so far): every failed save handled in the right order (`fixed` = `failed_saves`), the bug never triggered (`in_use_at_free=0`), no crash.
 
 Reports from other machines are welcome.
 
@@ -80,21 +85,15 @@ Reports from other machines are welcome.
 The DLL is written in C without the C runtime and needs only LLVM, not Visual Studio or the Windows SDK.
 
 - Windows: install [LLVM](https://github.com/llvm/llvm-project/releases), then run `build\build.bat`.
-- Linux / WSL / macOS: install `clang`, `lld` and `llvm` (for `llvm-dlltool`), then run `./build/build.sh`.
+- Linux / WSL / macOS: install `clang`, `lld` and `llvm`, then run `./build/build.sh`.
 
-The result is `out/dinput8.dll`.
+The result is `out/dinput8.dll`. Builds are reproducible: the same source and LLVM version give a byte-identical file (release 1.1.0: clang 22.1.2).
 
-## Tests
-
-The heap validation and quarantine logic can be tested on a simulated copy of the game's heap layout, on Linux, WSL or macOS:
-
-```
-./tests/run_tests.sh
-```
+Tests: `tests\run_tests.bat` on Windows, `./tests/run_tests.sh` on Linux, WSL or macOS.
 
 ## How this was made
 
-This fix was developed with the help of an LLM (Claude, by Anthropic). The analysis of the crash dumps, the reverse engineering of the game's allocator and the code of the DLL were done in a conversation with the model. I ran the game, collected the crash dumps and WinDbg output, and tested each version of the DLL over several hours of play. The results above come from those tests.
+This fix was developed with the help of an LLM (Claude, by Anthropic). The analysis of the crash dumps, the reverse engineering of the game and the code of the DLL were done in a conversation with the model. I ran the game, collected the crash dumps and logs, and tested each version of the DLL in play. The results above come from those tests.
 
 ## Disclaimer
 
@@ -108,8 +107,12 @@ License: MIT.
 
 Une petite `dinput8.dll` qui corrige le crash aléatoire de **Sekiro** (Steam, 1.6.0.0) qui survient sur certains PC toutes les quelques minutes, souvent pendant les chargements, avec une erreur `0xc0000005` à l'offset `0x1aa564f`, `0x1aa566d` ou `0x1aa573b` dans l'Observateur d'événements.
 
-**Installation :** copier `dinput8.dll` à côté de `sekiro.exe`, puis lancer le jeu depuis Steam. **Désinstallation :** supprimer le fichier.
+**Installation :** copier `dinput8.dll` à côté de `sekiro.exe`, puis lancer le jeu depuis Steam. Le journal `sekiro_crashfix.log` doit indiquer `loading sekiro_crashfix 1.1.0` puis `fix applied`. **Désinstallation :** supprimer le fichier.
 
-**Cause :** un bout de code du jeu décrémente encore le dernier champ d'un objet de 0x258 octets jusqu'à une demi-seconde après sa destruction. Ce champ fait alors partie des données internes de l'allocateur mémoire du jeu, qui se retrouve corrompu, et le jeu plante plus tard. La DLL garde ces objets détruits 10 secondes avant de les rendre à l'allocateur, ce qui neutralise la décrémentation tardive. Elle vérifie aussi chaque libération mémoire, en filet de sécurité. Détails dans [docs/TECHNICAL.md](docs/TECHNICAL.md) (en anglais).
+**Cause :** le jeu sauvegarde en arrière-plan, souvent plusieurs fois par minute. Quand une sauvegarde échoue parce qu'un autre programme a le fichier ouvert, le jeu traite l'erreur dans le mauvais ordre : il jette les données de la sauvegarde alors que la tâche de sauvegarde n'est pas terminée. Quelques millisecondes plus tard, la tâche les touche une dernière fois ; cette mémoire appartient déjà au gestionnaire de mémoire du jeu, qui est endommagé, et le jeu plante un peu plus tard.
 
-Ce correctif a été développé avec l'aide d'un LLM (Claude, d'Anthropic), qui a analysé les dumps, étudié l'allocateur du jeu et écrit le code. J'ai fourni les dumps et les sorties WinDbg, et testé chaque version en jeu.
+**Pourquoi seulement certains PC :** sur le PC de test, c'était Synology Drive Client, qui synchronise le dossier de sauvegarde : 3 sauvegardes sur 8 échouaient avec lui, 0 sur 23 sans lui. Tout outil de synchronisation ou de sauvegarde qui ouvre les fichiers de `%AppData%\Sekiro` peut le déclencher. **Contournement sans la DLL :** exclure `%AppData%\Sekiro` de ces programmes, ou les mettre en pause pendant le jeu.
+
+**Ce que fait la DLL :** elle remet les choses dans le bon ordre (le jeu attend la fin de la tâche avant de jeter ses données), et garde un filet de sécurité qui empêche le crash dans tous les cas. Un fichier vide `sekiro_crashfix_verbose.txt` à côté de `sekiro.exe` active un journal détaillé pour les rapports de bug. Détails dans [docs/TECHNICAL.md](docs/TECHNICAL.md) (en anglais).
+
+Ce correctif a été développé avec l'aide d'un LLM (Claude, d'Anthropic), qui a analysé les dumps, étudié le jeu et écrit le code. J'ai fourni les dumps et les journaux, et testé chaque version en jeu.

@@ -21,3 +21,6 @@ Sleep
 GetTickCount64
 VirtualQuery
 AddVectoredExceptionHandler
+GetFileAttributesW
+GetLastError
+SetLastError

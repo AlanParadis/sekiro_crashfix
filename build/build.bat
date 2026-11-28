@@ -7,7 +7,7 @@ llvm-dlltool -m i386:x86-64 -d src\kernel32.def -l out\kernel32.lib || goto :err
 clang --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Wno-unused-parameter ^
       -fno-builtin -fno-stack-protector -ffreestanding ^
       -c src\sekiro_crashfix.c -o out\sekiro_crashfix.obj || goto :err
-lld-link /dll /out:out\dinput8.dll /entry:DllMain /nodefaultlib /subsystem:windows ^
+lld-link /dll /Brepro /out:out\dinput8.dll /entry:DllMain /nodefaultlib /subsystem:windows ^
          /machine:x64 out\sekiro_crashfix.obj out\kernel32.lib || goto :err
 echo built out\dinput8.dll
 exit /b 0
