@@ -225,6 +225,23 @@ Enabled by an empty file `sekiro_crashfix_verbose.txt` next to `sekiro.exe`. It 
 - the save-file trace: every operation on a path containing `\AppData\Roaming\Sekiro\` is logged as `file: …`, and every failure as `FILE ERROR: … error=N` with the Windows error code (for example 5 = access denied, 32 = file in use by another process, 112 = disk full). Writes are tracked by handle for files opened for writing. The Windows last error is restored after logging, so the game sees exactly the same results;
 - a log line for every content free, release and quarantine release.
 
+### 6.6 Compatibility with SekiroFPSUnlockAndMoreNative and SekiroTSR (compat build)
+
+**Symptom.** With [SekiroFPSUnlockAndMoreNative](https://github.com/rootBrz/SekiroFPSUnlockAndMoreNative) 1.9.4 (installed as `d3dcompiler_43.dll` in the game folder) and SekiroTSR 1.2.0 (a ReShade add-on, DLSS on), the menus and HUD are drawn but the 3D picture is black, whatever the settings of either mod.
+
+**How it was found.**
+
+1. Memory dumps with and without SekiroTSR were compared against the clean decrypted image. The FPS mod makes 39 patches in `sekiro.exe` (20 hooked functions, 6 code caves, 13 byte patches) and SekiroTSR 8 hooks (including the game's `Present` wrapper `+1B63170` and `GetDesc` wrapper `+1B62950`). No function is hooked by both.
+2. The FPS mod's hooks outside the game: ReShade's `IDXGISwapChain::Present` (`dxgi.dll+17F910`, slot 8 of its swap-chain proxy) and `user32!ChangeDisplaySettingsExW`, `GetClientRect`, `MoveWindow`, `SetWindowPos`.
+3. A diagnostic list (below) undid all 44 at runtime, 10 ms after the FPS mod wrote them. The frame rate dropped to 60, which shows they were undone, and the picture stayed black, so none of them is the cause.
+4. Every log with both mods shows SekiroTSR initialising its renderer twice. The second time comes 30 ms after a second `D3D11CreateDeviceAndSwapChain` call, which the FPS mod makes (it contains the strings `d3d11.dll` and `D3D11CreateDeviceAndSwapChain` and resolves the function with `GetProcAddress`) to read DXGI function addresses. That throwaway device (`Width 0`, `R8G8B8A8`, 1 buffer) is destroyed 0.25 s later.
+
+**Cause.** ReShade reports the throwaway device to its add-ons. SekiroTSR re-initialises its renderer and DLSS on it and keeps using it after it has been destroyed, so the scene it outputs is black, while the UI, drawn by the game, is unaffected.
+
+**Fix.** At start-up, if a `d3dcompiler_43.dll` outside System32 is loaded, the DLL redirects that module's `GetProcAddress` import (`fps_compat_install`). A request for `D3D11CreateDeviceAndSwapChain` gets `fps_no_dummy_device`, which returns `E_FAIL` with null outputs; every other request is passed through. SekiroTSR then sees only the game's device. The FPS mod's game-code patches (frame rate and the rest) work as before; only its `Present` hook, which needs the throwaway device and sets the refresh rate in exclusive fullscreen, is not installed. Result on the test PC: locked 120 fps with DLSS (DLAA, preset M), no black screen.
+
+**Diagnostic list.** An optional file `sekiro_crashfix_unpatch.txt` lists code ranges, one per line, as `[module.dll!]RVA length`. Their original bytes are saved once the game's code is decrypted, before the other mods patch, and a thread restores them whenever they change (every 10 ms for 3 minutes, then every second). It was used for step 3 and is not needed for normal play.
+
 ## 7. Results on the test PC
 
 | Build | Session | Result |

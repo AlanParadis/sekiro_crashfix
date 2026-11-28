@@ -35,6 +35,7 @@
 #define AddVectoredExceptionHandler stub_AddVectoredExceptionHandler
 #define GetFileAttributesW stub_GetFileAttributesW
 #define GetLastError stub_GetLastError
+#define ReadFile stub_ReadFile
 #define SetLastError stub_SetLastError
 
 #include "../src/sekiro_crashfix.c"
@@ -72,6 +73,7 @@ void *AddVectoredExceptionHandler(u32 a, LONG (*f)(void *)) { return 0; }
 u32 GetFileAttributesW(const WCHAR *a) { return 0xFFFFFFFFu; }
 static u32 fake_last_error;
 u32 GetLastError(void) { return fake_last_error; }
+BOOL ReadFile(HANDLE h, void *b, u32 n, u32 *r, void *o) { *r = 0; return 0; }
 void SetLastError(u32 e) { fake_last_error = e; }
 
 /* ---- helpers ---- */

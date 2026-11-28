@@ -42,6 +42,11 @@
  *  5. Diagnostics: each failed save and each early free is logged. With
  *     the file sekiro_crashfix_verbose.txt next to sekiro.exe, the game's
  *     Release function and its save-file operations are traced as well.
+ *  6. Compatibility (this "compat" build): makes SekiroFPSUnlockAndMoreNative
+ *     work together with SekiroTSR (DLSS) by refusing the throwaway D3D11
+ *     device the FPS mod creates, on which SekiroTSR would otherwise
+ *     re-initialise DLSS (black 3D picture). A diagnostic list file,
+ *     sekiro_crashfix_unpatch.txt, can also undo other mods' patches.
  *
  * No byte of sekiro.exe on disk is modified. In memory, a few code
  * locations are redirected, each only after checking that it contains
@@ -51,7 +56,7 @@
  * Built without the C runtime (see build/). License: MIT.
  */
 
-#define SCF_VERSION "1.1.0"
+#define SCF_VERSION "1.1.0-compat"
 
 /* Top of the current thread's stack (TEB->StackBase). Overridable so the
  * heap logic can be unit-tested on another OS (see tests/). */
@@ -80,6 +85,7 @@ __declspec(dllimport) void * WINAPI GetModuleHandleW(const WCHAR *);
 __declspec(dllimport) u32    WINAPI GetModuleFileNameW(void *, WCHAR *, u32);
 __declspec(dllimport) HANDLE WINAPI CreateFileW(const WCHAR *, u32, u32, void *, u32, u32, HANDLE);
 __declspec(dllimport) BOOL   WINAPI WriteFile(HANDLE, const void *, u32, u32 *, void *);
+__declspec(dllimport) BOOL   WINAPI ReadFile(HANDLE, void *, u32, u32 *, void *);
 __declspec(dllimport) BOOL   WINAPI CloseHandle(HANDLE);
 __declspec(dllimport) void   WINAPI GetLocalTime(SYSTEMTIME *);
 __declspec(dllimport) BOOL   WINAPI DisableThreadLibraryCalls(void *);
@@ -1212,30 +1218,31 @@ static BOOL WINAPI w_MoveFileW(const WCHAR *a, const WCHAR *b) FT_PATH2("MoveFil
 static BOOL WINAPI w_CopyFileW(const WCHAR *a, const WCHAR *b, BOOL fe) FT_PATH2("CopyFileW", o_CopyFileW(a, b, fe), a, b, (u64)fe)
 static BOOL WINAPI w_DeleteFileW(const WCHAR *a) FT_PATH2("DeleteFileW", o_DeleteFileW(a), a, (const WCHAR *)0, ~0ull)
 
-/* Point one kernel32 import of sekiro.exe at a wrapper. Returns the slot. */
-static void **iat_slot(const char *fn) {
-    const u8 *nt = g_base + *(const u32 *)(g_base + 0x3C);
+/* Slot of one kernel32 import of a loaded module. */
+static void **iat_slot_in(u8 *mb, const char *fn) {
+    const u8 *nt = mb + *(const u32 *)(mb + 0x3C);
     u32 rva = *(const u32 *)(nt + 0x18 + 0x78);
     const u32 *d;
     if (!rva) return 0;
-    for (d = (const u32 *)(g_base + rva); d[3]; d += 5) {
-        const char *dll = (const char *)(g_base + d[3]);
+    for (d = (const u32 *)(mb + rva); d[3]; d += 5) {
+        const char *dll = (const char *)(mb + d[3]);
         const char *K = "kernel32.dll"; int k;
         u64 *oft, *ft;
         for (k = 0; K[k]; k++) { char c = dll[k]; if (c >= 'A' && c <= 'Z') c += 32; if (c != K[k]) break; }
         if (K[k] || dll[k]) continue;
         if (!d[0]) return 0;
-        oft = (u64 *)(g_base + d[0]); ft = (u64 *)(g_base + d[4]);
+        oft = (u64 *)(mb + d[0]); ft = (u64 *)(mb + d[4]);
         for (k = 0; oft[k]; k++) {
             const char *nm; int j;
             if (oft[k] >> 63) continue;                   /* by ordinal */
-            nm = (const char *)(g_base + (u32)oft[k] + 2);
+            nm = (const char *)(mb + (u32)oft[k] + 2);
             for (j = 0; fn[j] && nm[j] == fn[j]; j++) { }
             if (!fn[j] && !nm[j]) return (void **)&ft[k];
         }
     }
     return 0;
 }
+static void **iat_slot(const char *fn) { return iat_slot_in(g_base, fn); }
 typedef struct { const char *name; void *wrapper; void **orig; void **slot; } IatHook;
 static IatHook g_iat[] = {
     {"CreateFileW",      (void *)w_CreateFileW,      (void **)&o_CreateFileW,      0},
@@ -1254,6 +1261,64 @@ static int iat_set(void **slot, void *v) {
     if (!VirtualProtect(slot, 8, 0x04, &old)) return 0;
     *(void *volatile *)slot = v;
     VirtualProtect(slot, 8, old, &tmp);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Compatibility: SekiroFPSUnlockAndMoreNative + SekiroTSR (DLSS)      */
+/* ------------------------------------------------------------------ */
+/* The FPS mod (loaded as d3dcompiler_43.dll from the game folder)
+ * creates a throwaway D3D11 device and swap chain a few seconds after
+ * start-up, only to read DXGI function addresses. ReShade reports that
+ * device to its add-ons; SekiroTSR then re-initialises its renderer and
+ * DLSS on it, and is left on a destroyed device when the FPS mod releases
+ * it 0.25 s later: the 3D picture stays black. The FPS mod finds
+ * D3D11CreateDeviceAndSwapChain through GetProcAddress, so its
+ * GetProcAddress import is redirected here and that one function is
+ * answered with a stub that refuses to create the throwaway device. */
+typedef void *(WINAPI *pGetProcAddress)(void *, const char *);
+static pGetProcAddress o_fps_GetProcAddress;
+static volatile LONG g_n_fps_blocked;
+
+static long WINAPI fps_no_dummy_device(void *adapter, u32 type, void *sw, u32 flags, const void *levels,
+                                       u32 nlevels, u32 sdk, const void *desc, void **swap, void **dev,
+                                       u32 *level, void **ctx) {
+    (void)adapter; (void)type; (void)sw; (void)flags; (void)levels; (void)nlevels; (void)sdk; (void)desc;
+    if (swap) *swap = 0;
+    if (dev) *dev = 0;
+    if (ctx) *ctx = 0;
+    if (level) *level = 0;
+    if (__sync_add_and_fetch(&g_n_fps_blocked, 1) <= 5)
+        log_msg("compat: FPS mod's throwaway D3D11 device refused (keeps SekiroTSR's DLSS on the game's device)");
+    return (long)0x80004005;                     /* E_FAIL */
+}
+static void *WINAPI w_fps_GetProcAddress(void *mod, const char *name) {
+    if ((u64)name > 0xFFFF) {
+        static const char K[] = "D3D11CreateDeviceAndSwapChain";
+        int i;
+        for (i = 0; K[i] && name[i] == K[i]; i++) { }
+        if (!K[i] && !name[i]) return (void *)fps_no_dummy_device;
+    }
+    return o_fps_GetProcAddress(mod, name);
+}
+/* Installed from DllMain (all of the game's imports are mapped by then) and
+ * re-checked by the worker. Only for a d3dcompiler_43.dll outside System32. */
+static int fps_compat_install(void) {
+    u8 *m = (u8 *)GetModuleHandleW(L"d3dcompiler_43.dll");
+    WCHAR path[600]; u32 n, i, sys = 0;
+    void **slot;
+    if (!m) return 0;
+    n = GetModuleFileNameW(m, path, 590);
+    for (i = 0; i + 8 < n; i++) {                /* "\System32\" or "\SysWOW64\" means the real compiler */
+        WCHAR c0 = path[i + 1] | 32, c1 = path[i + 2] | 32, c2 = path[i + 3] | 32;
+        if (path[i] == '\\' && c0 == 's' && c1 == 'y' && c2 == 's') sys = 1;
+    }
+    if (sys) return 0;
+    slot = iat_slot_in(m, "GetProcAddress");
+    if (!slot || *slot == (void *)w_fps_GetProcAddress) return slot != 0;
+    o_fps_GetProcAddress = (pGetProcAddress)*slot;
+    if (!iat_set(slot, (void *)w_fps_GetProcAddress)) return 0;
+    log_msg("compat: FPS mod (d3dcompiler_43.dll in the game folder) found, its throwaway D3D11 device will be refused");
     return 1;
 }
 static void file_trace_install(void) {
@@ -1325,6 +1390,108 @@ static int apply(Patch *pt) {
     return write_code(s, pt->patch, pt->len) ? 1 : 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Diagnostic: undo other mods' patches (sekiro_crashfix_unpatch.txt)  */
+/* ------------------------------------------------------------------ */
+/* Each line of the file: "[module.dll!]<RVA hex> <length decimal>", '#'
+ * starts a comment. Without a module the RVA is in sekiro.exe. The
+ * original bytes are saved as soon as the game's code is decrypted, before
+ * the other mods start patching; afterwards a thread puts them back
+ * whenever they change (every 10 ms for 3 minutes, then every second).
+ * Used to find which patch of another mod causes a problem. */
+#define UP_N 64
+static u32 g_up_rva[UP_N];
+static int g_up_len[UP_N], g_up_hits[UP_N], g_up_n;
+static u8  g_up_orig[UP_N][32];
+static u8 *g_up_addr[UP_N];
+static char g_up_mod[UP_N][32];
+static WCHAR g_up_path[600];
+
+static int hexdig(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static void unpatch_load(void) {
+    static char buf[8192];
+    u32 got = 0; int i = 0;
+    HANDLE h = CreateFileW(g_up_path, 0x80000000u /*GENERIC_READ*/, 1, 0, 3 /*OPEN_EXISTING*/, 0x80, 0);
+    if (h == (HANDLE)(long long)-1) return;
+    ReadFile(h, buf, sizeof buf - 1, &got, 0);
+    CloseHandle(h);
+    buf[got] = 0;
+    while (buf[i] && g_up_n < UP_N) {
+        u32 rva = 0; int len = 0, d, any = 0, m = 0, j;
+        char mod[32];
+        while (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n') i++;
+        if (buf[i] == '#') { while (buf[i] && buf[i] != '\n') i++; continue; }
+        for (j = i; buf[j] && buf[j] != '!' && buf[j] != ' ' && buf[j] != '\n' && j - i < 31; j++) { }
+        if (buf[j] == '!') {                     /* module name */
+            for (; i < j; i++) mod[m++] = buf[i];
+            i++;
+        }
+        mod[m] = 0;
+        if (buf[i] == '+') i++;
+        while ((d = hexdig(buf[i])) >= 0) { rva = rva * 16 + (u32)d; i++; any = 1; }
+        while (buf[i] == ' ' || buf[i] == '\t') i++;
+        while (buf[i] >= '0' && buf[i] <= '9') { len = len * 10 + (buf[i] - '0'); i++; }
+        while (buf[i] && buf[i] != '\n') i++;
+        if (any && len > 0 && len <= 32 && rva >= 0x1000 && (m || rva < 0x291D000)) {
+            g_up_rva[g_up_n] = rva; g_up_len[g_up_n] = len;
+            for (j = 0; j <= m; j++) g_up_mod[g_up_n][j] = mod[j];
+            g_up_n++;
+        }
+    }
+}
+static void unpatch_save(void) {
+    int k, j;
+    for (k = 0; k < g_up_n; k++) {
+        u8 *base = g_base;
+        if (g_up_mod[k][0]) {
+            WCHAR w[32];
+            for (j = 0; g_up_mod[k][j]; j++) w[j] = (WCHAR)g_up_mod[k][j];
+            w[j] = 0;
+            base = (u8 *)GetModuleHandleW(w);
+        }
+        g_up_addr[k] = base ? base + g_up_rva[k] : 0;
+        if (g_up_addr[k])
+            for (j = 0; j < g_up_len[k]; j++) g_up_orig[k][j] = g_up_addr[k][j];
+        {
+            char buf[160]; int p = put_time(buf, 0);
+            p = put_str(buf, p, "unpatch: "); p = put_str(buf, p, g_up_mod[k][0] ? g_up_mod[k] : "sekiro.exe");
+            p = put_str(buf, p, "+"); p = put_hex(buf, p, g_up_rva[k], 7);
+            if (!g_up_addr[k]) p = put_str(buf, p, " module NOT loaded, ignored");
+            else if (g_up_mod[k][0]) { p = put_str(buf, p, " at "); p = put_hex(buf, p, (u64)g_up_addr[k], 12); }
+            buf[p++] = '\r'; buf[p++] = '\n';
+            if (g_up_mod[k][0] || !g_up_addr[k]) write_log(buf, p);
+        }
+    }
+}
+static u32 WINAPI unpatch_thread(void *arg) {
+    int k, n;
+    (void)arg;
+    for (n = 0; ; n++) {
+        for (k = 0; k < g_up_n; k++) {
+            u8 *s = g_up_addr[k];
+            if (s && !eq(s, g_up_orig[k], g_up_len[k])) {
+                if (g_up_hits[k]++ < 3) {
+                    char buf[200]; int p = put_time(buf, 0), j;
+                    p = put_str(buf, p, "unpatch: restored ");
+                    p = put_str(buf, p, g_up_mod[k][0] ? g_up_mod[k] : "sekiro");
+                    p = put_str(buf, p, "+"); p = put_hex(buf, p, g_up_rva[k], 7);
+                    p = put_str(buf, p, ", other mod had written");
+                    for (j = 0; j < g_up_len[k] && j < 16; j++) { buf[p++] = ' '; p = put_hex(buf, p, s[j], 2); }
+                    buf[p++] = '\r'; buf[p++] = '\n'; write_log(buf, p);
+                }
+                write_code(s, g_up_orig[k], g_up_len[k]);
+            }
+        }
+        Sleep(n < 18000 ? 10 : 1000);
+    }
+    return 0;
+}
+
 static void parse_sections(void) {
     const u8 *nt = g_base + *(const u32 *)(g_base + 0x3C);
     u16 nsec = *(const u16 *)(nt + 6), optsz = *(const u16 *)(nt + 0x14), k;
@@ -1348,6 +1515,15 @@ static u32 WINAPI worker(void *arg) {
             return 0;
         }
         Sleep(500);
+    }
+    fps_compat_install();                        /* in case the FPS mod was not mapped at DllMain time */
+    if (g_up_n) {                                /* diagnostic: undo other mods' patches */
+        char buf[120]; int p = put_time(buf, 0);
+        unpatch_save();
+        p = put_str(buf, p, "unpatch: watching "); p = put_dec(buf, p, (u64)g_up_n, 1);
+        p = put_str(buf, p, " code ranges from sekiro_crashfix_unpatch.txt\r\n");
+        write_log(buf, p);
+        CreateThread(0, 0, unpatch_thread, 0, 0, 0);
     }
     g_free_cont = (u64)g_base + RVA_FREE_CONT;
     make_jump(&g_p[0], RVA_SITE_A, 27, ORIG_A, err_stub_a, "site A");
@@ -1474,10 +1650,13 @@ BOOL WINAPI DllMain(void *inst, u32 reason, void *res) {
         path_in_game_dir(flag, slash, L"sekiro_crashfix_verbose.txt");
         g_verbose = GetFileAttributesW(flag) != 0xFFFFFFFFu;
         g_logicfix = 1;                          /* the fix: always on (quarantine stays as a safety net) */
+        path_in_game_dir(g_up_path, slash, L"sekiro_crashfix_unpatch.txt");
+        unpatch_load();
         path_in_game_dir(g_logpath, slash, L"sekiro_crashfix.log");
         log_msg(g_verbose ? "loading sekiro_crashfix " SCF_VERSION " (verbose)"
                           : "loading sekiro_crashfix " SCF_VERSION);
         parse_sections();
+        fps_compat_install();
         AddVectoredExceptionHandler(1, crash_veh);
         CreateThread(0, 0, worker, 0, 0, 0);
     }

@@ -4,6 +4,8 @@ A small `dinput8.dll` that fixes the random crash of **Sekiro: Shadows Die Twice
 
 *Version française plus bas.*
 
+> **This is the compatibility build (`compat` branch).** It contains the full crash fix plus a fix that lets [SekiroFPSUnlockAndMoreNative](https://github.com/rootBrz/SekiroFPSUnlockAndMoreNative) run together with SekiroTSR (DLSS/DLAA). If you only need the crash fix, use the regular build.
+
 ## Symptoms
 
 The game closes to the desktop without any message, typically after 5 to 20 minutes, often while loading (fast travel, death, entering an area). The Windows Event Viewer (Windows Logs → Application) shows an error like:
@@ -23,7 +25,7 @@ The fault offset is usually `0x1aa564f`, `0x1aa566d` or `0x1aa573b`. Sometimes t
 2. Put it in the game folder, next to `sekiro.exe`. In Steam: right-click Sekiro → Manage → Browse local files.
 3. Launch the game from Steam as usual.
 
-A file `sekiro_crashfix.log` appears in the same folder. Its first line should say `loading sekiro_crashfix 1.1.0`, and a few lines below you should see `fix applied` and `sekiro_crashfix 1.1.0 active`. If the version is different, an old copy of the DLL is still in the folder.
+A file `sekiro_crashfix.log` appears in the same folder. Its first line should say `loading sekiro_crashfix 1.1.0-compat`, and a few lines below you should see `fix applied` and `sekiro_crashfix 1.1.0-compat active`. If the version is different, an old copy of the DLL is still in the folder.
 
 **Uninstall:** delete `dinput8.dll`. Nothing else is modified, on disk or in your save.
 
@@ -32,6 +34,12 @@ A file `sekiro_crashfix.log` appears in the same folder. Its first line should s
 - Sekiro **1.6.0.0, Steam** only. On any other version the DLL finds unexpected code, writes `ERROR: game code never found, fix NOT applied` to the log and does nothing else.
 - It can't be used together with another mod that is also a `dinput8.dll` (for example Sekiro Mod Engine), since Windows loads only one file with that name.
 - Sekiro has no online mode, so there is no ban risk.
+
+### SekiroFPSUnlockAndMoreNative + SekiroTSR (DLSS)
+
+With both mods installed, the game shows its menus and HUD but the 3D picture stays black, whatever the settings. The FPS mod creates a temporary Direct3D device a few seconds after start-up, only to look up some functions, and destroys it right away. SekiroTSR sees that device appear, moves its DLSS onto it, and is left without a picture when it is destroyed.
+
+This build stops the FPS mod from creating that temporary device. Both mods then work: unlocked frame rate with DLSS/DLAA. The only FPS-mod feature this disables is its refresh-rate setting in exclusive fullscreen. When the FPS mod is detected, the log shows `compat: FPS mod … found`, then `compat: FPS mod's throwaway D3D11 device refused`. Without the FPS mod, this build behaves exactly like the regular one.
 
 ## What causes the crash
 
@@ -107,11 +115,13 @@ License: MIT.
 
 Une petite `dinput8.dll` qui corrige le crash aléatoire de **Sekiro** (Steam, 1.6.0.0) qui survient sur certains PC toutes les quelques minutes, souvent pendant les chargements, avec une erreur `0xc0000005` à l'offset `0x1aa564f`, `0x1aa566d` ou `0x1aa573b` dans l'Observateur d'événements.
 
-**Installation :** copier `dinput8.dll` à côté de `sekiro.exe`, puis lancer le jeu depuis Steam. Le journal `sekiro_crashfix.log` doit indiquer `loading sekiro_crashfix 1.1.0` puis `fix applied`. **Désinstallation :** supprimer le fichier.
+**Installation :** copier `dinput8.dll` à côté de `sekiro.exe`, puis lancer le jeu depuis Steam. Le journal `sekiro_crashfix.log` doit indiquer `loading sekiro_crashfix 1.1.0-compat` puis `fix applied`. **Désinstallation :** supprimer le fichier.
 
 **Cause :** le jeu sauvegarde en arrière-plan, souvent plusieurs fois par minute. Quand une sauvegarde échoue parce qu'un autre programme a le fichier ouvert, le jeu traite l'erreur dans le mauvais ordre : il jette les données de la sauvegarde alors que la tâche de sauvegarde n'est pas terminée. Quelques millisecondes plus tard, la tâche les touche une dernière fois ; cette mémoire appartient déjà au gestionnaire de mémoire du jeu, qui est endommagé, et le jeu plante un peu plus tard.
 
 **Pourquoi seulement certains PC :** sur le PC de test, c'était Synology Drive Client, qui synchronise le dossier de sauvegarde : 3 sauvegardes sur 8 échouaient avec lui, 0 sur 23 sans lui. Tout outil de synchronisation ou de sauvegarde qui ouvre les fichiers de `%AppData%\Sekiro` peut le déclencher. **Contournement sans la DLL :** exclure `%AppData%\Sekiro` de ces programmes, ou les mettre en pause pendant le jeu.
+
+**Version de compatibilité (branche `compat`) :** avec SekiroFPSUnlockAndMoreNative et SekiroTSR (DLSS) ensemble, l'image 3D reste noire (seuls les menus et le HUD s'affichent), quels que soient les réglages. Le mod FPS crée un périphérique Direct3D temporaire au démarrage pour lire quelques adresses de fonctions, puis le détruit ; SekiroTSR y déplace son DLSS et se retrouve sans image. Cette version empêche la création de ce périphérique temporaire : les deux mods fonctionnent (FPS débloqués et DLSS/DLAA). Seul le réglage de fréquence d'affichage du mod FPS en plein écran exclusif est désactivé.
 
 **Ce que fait la DLL :** elle remet les choses dans le bon ordre (le jeu attend la fin de la tâche avant de jeter ses données), et garde un filet de sécurité qui empêche le crash dans tous les cas. Un fichier vide `sekiro_crashfix_verbose.txt` à côté de `sekiro.exe` active un journal détaillé pour les rapports de bug. Détails dans [docs/TECHNICAL.md](docs/TECHNICAL.md) (en anglais).
 
